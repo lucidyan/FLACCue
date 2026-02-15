@@ -508,7 +508,7 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                     end_time = end_split[0]*60 + end_split[1] + end_split[2]/75
                 toreturn['st_size'] = int((end_time - start_time) *
                                           f.info.channels *
-                                          (f.info.bits_per_sample/8) *
+                                          (f.info.bits_per_sample / 8) *
                                           f.info.sample_rate)
                 # Ensure the mode shows the file as readable.
                 toreturn['st_mode'] = toreturn['st_mode'] | 0o444
@@ -527,8 +527,9 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
         toreturn['st_mode'] = toreturn['st_mode'] | 0o444
         return toreturn
 
-    def open(self, path, flags, *args, **pargs):
+    def open(self, path, fi, *args, **pargs):
         """Open the specified path."""
+        flags = fi.flags
         # We don't want FLACCue messing with actual data.
         # Only allow Read-Only access.
         if(flags & (os.O_WRONLY | os.O_RDWR)):
@@ -562,8 +563,13 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
             else:
                 end_time = end_split[0]*60 + end_split[1] + end_split[2]/75
 
+            # Use direct_io for virtual tracks so the kernel doesn't
+            # pad reads with zeros based on the (estimated) stat size.
+            fi.direct_io = 1
+
             # Hold a file handle for the actual file.
-            fd = os.open(path, flags, *args, **pargs)
+            fd = os.open(path, flags)
+            fi.fh = fd
             with self.rwlock:
                 # If we've already processed this file and still have it in memory.
                 if(raw_path in self._open_subtracks):
@@ -571,8 +577,8 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                         # Update the stored info.
                         self._open_subtracks[raw_path]['Last Access'] = time.time()
                         self._open_subtracks[raw_path]['Positions'][fd] = 0
-                        # Return the file handle.
-                        return fd
+                        # Return success.
+                        return 0
                     else:
                         # We're still processing this track. Wait for it to finish.
                         process = False
@@ -712,17 +718,19 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                         if(self._open_subtracks[raw_path]['Audio'] is not None):
                             break
                     time.sleep(0.1)
-            # Return the file handle.
-            return fd
+            # Return success.
+            return 0
         else:
             # With any other file, just pass it along normally.
             # This allows FLAC files to be read with a FLACCue path.
             # Note that you do not want to run this as root as this will
             # give anyone read access to any file.
-            return os.open(self.clean_path(path), flags, *args, **pargs)
+            fi.fh = os.open(self.clean_path(path), flags)
+            return 0
 
-    def read(self, path, size, offset, fh, *args, **pargs):
+    def read(self, path, size, offset, fi, *args, **pargs):
         """Read data from the path."""
+        fh = fi.fh
         with self.rwlock:
             if(path in self._open_subtracks):
                 real = False
@@ -767,8 +775,9 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
 
         return ['.', '..'] + files
 
-    def release(self, path, fh, *args, **pargs):
+    def release(self, path, fi, *args, **pargs):
         """Release the file handle."""
+        fh = fi.fh
         with(self.rwlock):
             # If we're closing a FLACCue file...
             if(path in self._open_subtracks):
@@ -803,4 +812,4 @@ if __name__ == '__main__':
 
     fuse_obj = fuse.FUSE(FLACCue(args.root, args.mount, format=args.format, verbose=args.verbose),
                          args.mount, foreground=True, allow_other=True,
-                         attr_timeout=0, entry_timeout=0)
+                         raw_fi=True)
