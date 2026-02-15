@@ -468,6 +468,7 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
         If it's one of the FLACCue paths, we need to adjust the file size to be
         appropriate for the shortened data.
         """
+        original_path = path
         path, meta = self.find_cue_path(path)
         if('.flaccuesplit.' in path):
             try:
@@ -480,7 +481,17 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                 toreturn = dict((key, getattr(st, key)) for key in (
                                 'st_atime', 'st_ctime', 'st_gid', 'st_mode', 'st_mtime',
                                 'st_nlink', 'st_size', 'st_uid'))
-                # Estimate the file size.
+                # If the track has been loaded, use the actual data size.
+                # This is critical for compressed formats (FLAC, etc.) where
+                # the estimate below would be raw PCM size, not the actual
+                # encoded size — causing players to read past real EOF.
+                with self.rwlock:
+                    if(original_path in self._open_subtracks and
+                       self._open_subtracks[original_path]['Audio'] is not None):
+                        toreturn['st_size'] = len(self._open_subtracks[original_path]['Audio'])
+                        toreturn['st_mode'] = toreturn['st_mode'] | 0o444
+                        return toreturn
+                # Estimate the file size (before track is loaded).
                 f = mutagen.File(path)
                 start, end = times.split('.')
                 # Minutes:Seconds:Frames
@@ -520,7 +531,7 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
         """Open the specified path."""
         # We don't want FLACCue messing with actual data.
         # Only allow Read-Only access.
-        if((flags | os.O_RDONLY) == 0):
+        if(flags & (os.O_WRONLY | os.O_RDWR)):
             raise ValueError('Can only open files read-only.')
         raw_path = path
         path, meta = self.find_cue_path(path, verbose=self._verbose)
@@ -546,8 +557,8 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                 start_time = start_split[0]*60 + start_split[1] + start_split[2]/75
             end_split = [int(x) for x in end.split(':')]
             if(len(end_split) != 3):
-                # Nothing longer than 10 hours.
-                end_time = 3600*10
+                # Use actual file duration from mutagen.
+                end_time = mutagen.File(path).info.length
             else:
                 end_time = end_split[0]*60 + end_split[1] + end_split[2]/75
 
@@ -613,8 +624,52 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                                                   format=self._format, **meta)
                         # Do the conversion. Capture stdout into a buffer.
                         data, _ = output.run(capture_stdout=True)
-                        # Convert the buffer to a numpy array. Use bytes to access just like a
-                        # normal file.
+                        # Fix headers for pipe output. ffmpeg can't seek back
+                        # on pipes, so duration/size fields are wrong (0 or
+                        # 0xFFFFFFFF). Patch them with actual values so media
+                        # servers (Navidrome, Plex) get correct track duration.
+                        import struct
+                        if(len(data) > 44 and data[:4] == b'RIFF'):
+                            # WAV: fix RIFF chunk size and data chunk size.
+                            data = bytearray(data)
+                            struct.pack_into('<I', data, 4, len(data) - 8)
+                            data_offset = data.find(b'data', 12, min(len(data), 1024))
+                            if(data_offset >= 0):
+                                struct.pack_into('<I', data, data_offset + 4, len(data) - data_offset - 8)
+                            data = bytes(data)
+                        elif(len(data) > 42 and data[:4] == b'fLaC'):
+                            # FLAC: fix total_samples in STREAMINFO block.
+                            # ffmpeg writes 0 when piping since it can't seek back.
+                            # Layout: "fLaC"(4) + block_header(4) + STREAMINFO(34)
+                            # In STREAMINFO, total_samples is a 36-bit field:
+                            #   byte 21 lower 4 bits = total_samples[35:32]
+                            #   bytes 22-25 = total_samples[31:0] (big-endian)
+                            # Compute from actual audio: data size minus all
+                            # metadata blocks, divided by bytes per sample per channel.
+                            # Easier: use sample_rate and known duration.
+                            f_info = mutagen.File(path)
+                            sr_bits = data[18] << 12 | data[19] << 4 | (data[20] >> 4)
+                            channels = ((data[20] >> 1) & 0x07) + 1
+                            bps = ((data[20] & 0x01) << 4 | (data[21] >> 4)) + 1
+                            # Calculate total samples from actual audio data.
+                            # Find end of all metadata blocks to get audio frame offset.
+                            offset = 4  # after "fLaC"
+                            while offset < len(data) - 4:
+                                is_last = (data[offset] & 0x80) != 0
+                                block_len = (data[offset + 1] << 16 |
+                                             data[offset + 2] << 8 |
+                                             data[offset + 3])
+                                offset += 4 + block_len
+                                if(is_last):
+                                    break
+                            # total_samples from duration (more reliable than
+                            # trying to count FLAC frames in the bitstream).
+                            total_samples = int((end_time - start_time) * sr_bits)
+                            data = bytearray(data)
+                            # Preserve upper 4 bits of byte 21 (bps field)
+                            data[21] = (data[21] & 0xF0) | ((total_samples >> 32) & 0x0F)
+                            struct.pack_into('>I', data, 22, total_samples & 0xFFFFFFFF)
+                            data = bytes(data)
                     # Convert the buffer to a numpy array. Use bytes to access just like a
                     # normal file.
                     audio = numpy.frombuffer(data, dtype=numpy.uint8)
@@ -645,9 +700,18 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                     thread = threading.Thread(target=cleanup)
                     thread.start()
 
-                # Start a thread running that function.
-                thread = threading.Thread(target=load)
-                thread.start()
+                # Load synchronously so the data (and its actual size)
+                # is available before the first read/stat. This ensures
+                # getattr returns the real file size, not a PCM estimate.
+                load()
+            else:
+                # Another thread is already loading this track.
+                # Wait for it to finish so size is correct.
+                while(True):
+                    with(self.rwlock):
+                        if(self._open_subtracks[raw_path]['Audio'] is not None):
+                            break
+                    time.sleep(0.1)
             # Return the file handle.
             return fd
         else:
@@ -655,7 +719,7 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
             # This allows FLAC files to be read with a FLACCue path.
             # Note that you do not want to run this as root as this will
             # give anyone read access to any file.
-            return os.open(path, flags, *args, **pargs)
+            return os.open(self.clean_path(path), flags, *args, **pargs)
 
     def read(self, path, size, offset, fh, *args, **pargs):
         """Read data from the path."""
@@ -672,21 +736,12 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
             # For all non-FLACCue files, just access it normally.
             os.lseek(fh, offset, 0)
             return os.read(fh, size)
-        # Wait for the file to finish opening.
-        while(True):
-            with(self.rwlock):
-                self._open_subtracks[path]['Last Access'] = time.time()
-                if(self._open_subtracks[path]['Audio'] is not None):
-                    audio = self._open_subtracks[path]['Audio']
-                    break
-            time.sleep(0.1)
-        # Return the data requested.
-        if(offset > len(audio)):
-            # If we're looking near the end of the file,
-            # handle the fact that compression could change the size.
-            reported_size = self.getattr(path)['st_size']
-            if(offset < reported_size):
-                offset = len(audio) - (reported_size - offset)
+        # Data is always loaded by the time read() is called (open blocks until ready).
+        with(self.rwlock):
+            self._open_subtracks[path]['Last Access'] = time.time()
+            audio = self._open_subtracks[path]['Audio']
+        if(audio is None or offset >= len(audio)):
+            return b''
         return audio[offset:offset+size].tobytes()
 
     def readdir(self, path, fh, *args, **pargs):
@@ -747,4 +802,5 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     fuse_obj = fuse.FUSE(FLACCue(args.root, args.mount, format=args.format, verbose=args.verbose),
-                         args.mount, foreground=True, allow_other=True)
+                         args.mount, foreground=True, allow_other=True,
+                         attr_timeout=0, entry_timeout=0)
