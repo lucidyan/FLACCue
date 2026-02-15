@@ -1,5 +1,30 @@
 # FLACCue
-FLAC cuesheet support in a FUSE filesystem. Designed to integrate with Plex.
+FLAC cuesheet support in a FUSE filesystem. Designed to integrate with Plex, Navidrome, and other media servers.
+
+## Usage
+
+```
+python3 flaccue.py <source_dir> <mount_point> [-f FORMAT] [-v]
+```
+
+**Always use `-f wav`** for reliable playback duration reporting. Compressed
+formats (flac, etc.) have inherently unpredictable output sizes that confuse
+some media servers and players.
+
+### Synology NAS
+
+```bash
+export FUSE_LIBRARY_PATH=/usr/lib/libfuse.so
+/var/services/homes/<user>/Software/FLACCue/.venv/bin/python \
+    /var/services/homes/<user>/Software/FLACCue/FLACCue \
+    /volume1/music /volume1/Media/data/media/music/flaccue -f wav -v
+```
+
+### macOS / Linux
+
+```bash
+python3 flaccue.py /path/to/music /path/to/mount -f wav -v
+```
 
 When running, this filesystem will automatically expand .cue files into
 separate tracks. When accessing the tracks, it will use ffmpeg to extract
