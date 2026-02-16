@@ -921,10 +921,15 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('root', help='The location to replicate with .cue parsing.')
     parser.add_argument('mount', help='The location to mount the FUSE filesystem.')
+    # TODO: FLAC output format is broken — getattr() size estimate uses
+    # raw PCM formula which doesn't match actual compressed size, causing
+    # TagLib to report duration=0. Fix requires predicting compressed size
+    # or a two-pass approach. Only WAV is supported for now.
     parser.add_argument('-f', '--format',
                         dest='format', type=str,
-                        default='wav',
-                        help='The audio file format to use for the split files.')
+                        default='wav', choices=['wav'],
+                        help='The audio file format to use for the split files. '
+                             'Only wav is currently supported.')
     parser.add_argument('-v', '--verbose',
                         dest='verbose', action='store_true',
                         help='Whether to print verbose messages.')
