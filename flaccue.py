@@ -7,13 +7,14 @@ give anyone read access to any file by just prepending /flaccue/.
 """
 
 
+import errno
+import hashlib
 import os
 import struct
 import tempfile
 
 import ffmpeg
 import mutagen
-import numpy
 import time
 import threading
 
@@ -235,8 +236,8 @@ CUE_END_OF_FILE = '-1'
 READ_PERMISSION_BITS = 0o444
 
 # Track cache cleanup timing.
-CACHE_IDLE_TIMEOUT_SECONDS = 60
-CACHE_CLEANUP_POLL_SECONDS = 5
+CACHE_IDLE_TIMEOUT_SECONDS = 86400  # 24 hours
+CACHE_CLEANUP_POLL_SECONDS = 60
 
 # WAV format constants.
 WAV_MAGIC = b'RIFF'
@@ -247,6 +248,8 @@ WAV_DATA_CHUNK_ID = b'data'
 WAV_DATA_SEARCH_START = 12     # skip past RIFF header + WAVE marker
 WAV_DATA_SEARCH_LIMIT = 1024   # search range for data chunk
 WAV_DATA_CHUNK_HEADER_SIZE = 8 # "data" + 4-byte size
+# ffmpeg's default WAV codec is pcm_s16le regardless of source bit depth.
+WAV_OUTPUT_BYTES_PER_SAMPLE = 2
 
 # FLAC format constants.
 FLAC_MAGIC = b'fLaC'
@@ -329,7 +332,8 @@ def _patch_flac_header(data, duration_seconds):
 class FLACCue(fuse.LoggingMixIn, fuse.Operations):
     """FUSE filesystem to parse .cue files into separate tracks."""
 
-    def __init__(self, root, mount, format='wav', use_tempfile=False, cache_cue=True, verbose=False):
+    def __init__(self, root, mount, format='wav', use_tempfile=False,
+                 cache_cue=True, cache_dir=None, cache_ttl=None, verbose=False):
         """Initialize the filesystem for the root path.
 
         Parameters
@@ -350,6 +354,12 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
         cache_cue : bool
             If True, cache parsed cue files. Otherwise, parse
             cue files every time the filesystem accesses them.
+        cache_dir : str or None
+            Directory to store decoded track cache files on disk.
+            When None, decoded tracks are held in memory.
+        cache_ttl : int or None
+            Seconds to keep decoded tracks in cache after last access.
+            Defaults to CACHE_IDLE_TIMEOUT_SECONDS.
         verbose : bool
             If True, print out extra information that may be useful
             for debugging.
@@ -361,9 +371,23 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
         self._format = format
         self._verbose = verbose
         self._use_tempfile = use_tempfile
+        # Disk cache for decoded tracks.
+        self._cache_dir = cache_dir
+        self._cache_ttl = cache_ttl if cache_ttl is not None else CACHE_IDLE_TIMEOUT_SECONDS
+        if self._cache_dir:
+            os.makedirs(self._cache_dir, exist_ok=True)
+            # Clean stale cache files from previous runs.
+            for f in os.listdir(self._cache_dir):
+                try:
+                    os.unlink(os.path.join(self._cache_dir, f))
+                except OSError:
+                    pass
         if(cache_cue):
             self._cue_cache = {}
             self._track_cache = {}
+        # Start background thread to evict stale decoded tracks.
+        cleanup = threading.Thread(target=self._cleanup_cache, daemon=True)
+        cleanup.start()
 
     def __call__(self, op, path, *args, **pargs):
         """Transfer any call to this filesystem to include the root path."""
@@ -542,7 +566,8 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                 dir_path = self.clean_path(os.path.dirname(path))
                 files = os.listdir(dir_path)
                 for cue_file in files:
-                    if(os.path.splitext(cue_file)[1] == '.cue'):
+                    if(os.path.splitext(cue_file)[1] == '.cue' and
+                       os.path.isfile(os.path.join(dir_path, cue_file))):
                         try:
                             # Don't use verbose here. Overly spammy.
                             to_add, metadata, to_remove = self.get_cue_files(os.path.join(dir_path, cue_file))
@@ -583,30 +608,52 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
                 toreturn = dict((key, getattr(st, key)) for key in (
                                 'st_atime', 'st_ctime', 'st_gid', 'st_mode', 'st_mtime',
                                 'st_nlink', 'st_size', 'st_uid'))
-                # If the track has been loaded, use the actual data size.
-                # This is critical for compressed formats (FLAC, etc.) where
-                # the estimate below would be raw PCM size, not the actual
-                # encoded size — causing players to read past real EOF.
+                # If the track has already been decoded, use its exact size.
                 with self.rwlock:
                     if(original_path in self._open_subtracks and
-                       self._open_subtracks[original_path]['Audio'] is not None):
-                        toreturn['st_size'] = len(self._open_subtracks[original_path]['Audio'])
+                       self._open_subtracks[original_path]['CacheFile'] is not None):
+                        toreturn['st_size'] = self._open_subtracks[original_path]['Size']
                         toreturn['st_mode'] = toreturn['st_mode'] | READ_PERMISSION_BITS
                         return toreturn
-                # Estimate the file size (before track is loaded).
+                # Estimate the file size before the track is decoded.
+                # TagLib (used by Navidrome) validates that each RIFF
+                # chunk's declared size fits within stat size — if our
+                # estimate is even 1 byte too small, TagLib skips the
+                # data chunk and reports duration = 0.  We therefore
+                # *overestimate*: raw PCM + WAV header + generous
+                # allowance for the LIST/INFO metadata chunk that
+                # ffmpeg writes.  With direct_io enabled the kernel
+                # will not pad reads to match this size.
                 f = mutagen.File(path)
                 start, end = times.split('.')
                 start_time = cue_time_to_seconds(start) or 0
                 end_time = cue_time_to_seconds(end) or f.info.length
-                toreturn['st_size'] = int((end_time - start_time) *
-                                          f.info.channels *
-                                          (f.info.bits_per_sample / 8) *
-                                          f.info.sample_rate)
+                duration = end_time - start_time
+                if self._format in UNCOMPRESSED_FORMATS:
+                    # ffmpeg outputs pcm_s16le (2 bytes/sample) for WAV
+                    # regardless of source bit depth (e.g. 24-bit FLAC →
+                    # 16-bit WAV).  Use the output format's bytes-per-
+                    # sample, not the source file's, for the estimate.
+                    pcm_size = int(duration *
+                                   f.info.channels *
+                                   WAV_OUTPUT_BYTES_PER_SAMPLE *
+                                   f.info.sample_rate)
+                    # 44 bytes for the standard WAV header (RIFF + fmt + data
+                    # chunk headers) plus 4096 bytes to cover the variable-
+                    # length LIST/INFO metadata chunk that ffmpeg appends.
+                    pcm_size += WAV_MIN_HEADER_SIZE + 4096
+                else:
+                    pcm_size = int(duration *
+                                   f.info.channels *
+                                   (f.info.bits_per_sample / 8) *
+                                   f.info.sample_rate)
+                toreturn['st_size'] = pcm_size
                 # Ensure the mode shows the file as readable.
                 toreturn['st_mode'] = toreturn['st_mode'] | READ_PERMISSION_BITS
                 return toreturn
             except Exception:
-                print(f'Error getting attributes for {raw_path}:', file=sys.stderr, flush=True)
+                print(f'Error getting attributes for {raw_path}: {sys.exc_info()[1]}',
+                      file=sys.stderr, flush=True)
                 import traceback
                 traceback.print_exc()
         # Otherwise, just get the normal info.
@@ -619,26 +666,147 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
         toreturn['st_mode'] = toreturn['st_mode'] | READ_PERMISSION_BITS
         return toreturn
 
+    def _estimate_wav_size(self, source_path, start_time, end_time):
+        """Estimate the WAV file size for a track, matching getattr().
+
+        Returns the same value that getattr() uses for st_size so that
+        decoded data can be padded to match.
+        """
+        f = mutagen.File(source_path)
+        duration = end_time - start_time
+        if self._format in UNCOMPRESSED_FORMATS:
+            size = int(duration *
+                       f.info.channels *
+                       WAV_OUTPUT_BYTES_PER_SAMPLE *
+                       f.info.sample_rate)
+            size += WAV_MIN_HEADER_SIZE + 4096
+        else:
+            size = int(duration *
+                       f.info.channels *
+                       (f.info.bits_per_sample / 8) *
+                       f.info.sample_rate)
+        return size
+
+    def _cache_path(self, raw_path):
+        """Return a unique cache file path for a given track path."""
+        h = hashlib.md5(raw_path.encode('utf-8')).hexdigest()
+        return os.path.join(self._cache_dir, h + '.' + self._format)
+
+    def _decode_track(self, raw_path, source_path, start_time, end_time, meta):
+        """Decode a cue track via ffmpeg and cache to disk.
+
+        Returns the size in bytes of the decoded audio.  If the track
+        is already cached the decode is skipped.
+        """
+        # Fast path: already decoded and cached on disk.
+        with self.rwlock:
+            if(raw_path in self._open_subtracks and
+               self._open_subtracks[raw_path]['CacheFile'] is not None):
+                self._open_subtracks[raw_path]['Last Access'] = time.time()
+                return self._open_subtracks[raw_path]['Size']
+
+        # Mark as in-progress so concurrent callers wait.
+        need_decode = False
+        with self.rwlock:
+            if(raw_path not in self._open_subtracks):
+                self._open_subtracks[raw_path] = {'Positions': {},
+                                                   'Last Access': time.time(),
+                                                   'CacheFile': None,
+                                                   'Size': 0}
+                need_decode = True
+
+        if(need_decode):
+            if(self._verbose):
+                print(f'Loading {raw_path}...', flush=True)
+            track = ffmpeg.input(source_path)
+            try:
+                output = track.output('pipe:', ss=start_time, to=end_time,
+                                      format=self._format, compression_level=0,
+                                      **meta)
+            except TypeError:
+                output = track.output('pipe:', ss=start_time, to=end_time,
+                                      format=self._format, **meta)
+            data, _ = output.run(capture_stdout=True)
+            # Pad WAV data to match the stat size from getattr().
+            if self._format in UNCOMPRESSED_FORMATS:
+                try:
+                    target = self._estimate_wav_size(
+                        source_path, start_time, end_time)
+                    if len(data) < target:
+                        data = data + b'\x00' * (target - len(data))
+                except Exception:
+                    pass
+            data = _patch_wav_header(data)
+            data = _patch_flac_header(data, end_time - start_time)
+            size = len(data)
+            if self._cache_dir:
+                # Write to disk cache file.
+                cache_file = self._cache_path(raw_path)
+                with open(cache_file, 'wb') as f:
+                    f.write(data)
+                del data
+            else:
+                # No disk cache — hold in memory.
+                cache_file = data
+
+            with self.rwlock:
+                self._open_subtracks[raw_path]['Last Access'] = time.time()
+                self._open_subtracks[raw_path]['CacheFile'] = cache_file
+                self._open_subtracks[raw_path]['Size'] = size
+            if(self._verbose):
+                where = 'disk' if self._cache_dir else 'memory'
+                print(f'{raw_path} cached to {where} ({size} bytes).', flush=True)
+        else:
+            # Another caller is already decoding — wait for it.
+            while(True):
+                with self.rwlock:
+                    if(self._open_subtracks[raw_path]['CacheFile'] is not None):
+                        break
+                time.sleep(0.1)
+
+        with self.rwlock:
+            return self._open_subtracks[raw_path]['Size']
+
+    def _cleanup_cache(self):
+        """Background thread: evict decoded tracks idle for too long."""
+        poll = max(CACHE_CLEANUP_POLL_SECONDS, self._cache_ttl // 10)
+        while True:
+            time.sleep(poll)
+            now = time.time()
+            to_delete = []
+            with self.rwlock:
+                stale = [p for p, entry in self._open_subtracks.items()
+                         if len(entry['Positions']) == 0 and
+                         now - entry['Last Access'] > self._cache_ttl]
+                for p in stale:
+                    cache_file = self._open_subtracks[p].get('CacheFile')
+                    if isinstance(cache_file, str) and cache_file:
+                        to_delete.append(cache_file)
+                    del self._open_subtracks[p]
+                    if self._verbose:
+                        print(f'{p} evicted from cache.', flush=True)
+            # Delete disk files outside the lock.
+            for f in to_delete:
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+
     def open(self, path, fi, *args, **pargs):
         """Open the specified path."""
         flags = fi.flags
         # We don't want FLACCue messing with actual data.
         # Only allow Read-Only access.
         if(flags & (os.O_WRONLY | os.O_RDWR)):
-            raise ValueError('Can only open files read-only.')
+            raise fuse.FuseOSError(errno.EROFS)
         raw_path = path
         path, meta = self.find_cue_path(path, verbose=self._verbose)
         # Handle the FLACCue files.
         if('.flaccuesplit.' in path):
-            # Get a path to the actual file name.
-            # Note that files accessed through FLACCue will
-            # still read normally--we just need to trim off the song
-            # times and fix the file extension.
             path, flaccue_details = path.split('.flaccuesplit.')
             path = self.clean_path(path)
             times, extension = os.path.splitext(flaccue_details)
 
-            # Parse cue sheet start/end timestamps to seconds.
             start, end = times.split('.')
             start_time = cue_time_to_seconds(start) or 0
             end_time = cue_time_to_seconds(end) or mutagen.File(path).info.length
@@ -647,112 +815,15 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
             # pad reads with zeros based on the (estimated) stat size.
             fi.direct_io = 1
 
-            # Hold a file handle for the actual file.
             fd = os.open(path, flags)
             fi.fh = fd
+
+            # Decode (or wait for a concurrent decode triggered by getattr).
+            self._decode_track(raw_path, path, start_time, end_time, meta)
+
             with self.rwlock:
-                # If we've already processed this file and still have it in memory.
-                if(raw_path in self._open_subtracks):
-                    if(self._open_subtracks[raw_path]['Audio'] is not None):
-                        # Update the stored info.
-                        self._open_subtracks[raw_path]['Last Access'] = time.time()
-                        self._open_subtracks[raw_path]['Positions'][fd] = 0
-                        # Return success.
-                        return 0
-                    else:
-                        # We're still processing this track. Wait for it to finish.
-                        process = False
-                        self._open_subtracks[raw_path]['Positions'][fd] = 0
-                else:
-                    # This is a new track to process.
-                    process = True
-                    self._open_subtracks[raw_path] = {'Positions': {fd: 0},
-                                                      'Last Access': time.time(),
-                                                      'Audio': None,
-                                                      }
-            if(process):
-                def load():
-                    if(self._verbose):
-                        print(f'Loading {raw_path}...', flush=True)
-                    # Otherwise, we have to process the FLAC file to extract the track.
-                    # Open the file with FFMPEG.
-                    track = ffmpeg.input(path)
-                    if(self._use_tempfile):
-                        # Use a tempfile so ffmpeg can update metadata after finishing
-                        # compression.
-                        with tempfile.TemporaryDirectory() as temp:
-                            filename = os.path.join(temp, f'temp.{self._format}')
-                            # Set the output to convert to a temporary file.
-                            # Trim it to start at start_time and end at end_time.
-                            try:
-                                output = track.output(filename, ss=start_time, to=end_time,
-                                                      format=self._format, compression_level=0,
-                                                      **meta)
-                            except TypeError:
-                                # compression_level not supported for the format?
-                                output = track.output(filename, ss=start_time, to=end_time,
-                                                      format=self._format, **meta)
-                            # Do the conversion.
-                            output.run()
-                            # Read the temporary file in as a bytes buffer.
-                            with open(filename, 'rb') as f:
-                                data = f.read()
-                    else:
-                        # Set the output to convert to a wave file and pipe to stdout.
-                        # Trim it to start at start_time and end at end_time.
-                        try:
-                            output = track.output('pipe:', ss=start_time, to=end_time,
-                                                  format=self._format, compression_level=0,
-                                                  **meta)
-                        except TypeError:
-                            # compression_level not supported for the format?
-                            output = track.output('pipe:', ss=start_time, to=end_time,
-                                                  format=self._format, **meta)
-                        # Do the conversion. Capture stdout into a buffer.
-                        data, _ = output.run(capture_stdout=True)
-                        # Fix headers for pipe output (ffmpeg can't seek back).
-                        data = _patch_wav_header(data)
-                        data = _patch_flac_header(data, end_time - start_time)
-                    # Convert the buffer to a numpy array. Use bytes to access just like a
-                    # normal file.
-                    audio = numpy.frombuffer(data, dtype=numpy.uint8)
+                self._open_subtracks[raw_path]['Positions'][fd] = 0
 
-                    with(self.rwlock):
-                        # Keep a copy of the data in memory.
-                        self._open_subtracks[raw_path]['Last Access'] = time.time()
-                        self._open_subtracks[raw_path]['Audio'] = audio
-
-                    # Define a function that will clean up the memory use once it hasn't been
-                    # used for a while.
-                    def cleanup():
-                        while(True):
-                            with(self.rwlock):
-                                idle = time.time() - self._open_subtracks[raw_path]['Last Access']
-                                no_readers = len(self._open_subtracks[raw_path]['Positions']) == 0
-                                if(idle > CACHE_IDLE_TIMEOUT_SECONDS and no_readers):
-                                    del self._open_subtracks[raw_path]
-                                    break
-                            time.sleep(CACHE_CLEANUP_POLL_SECONDS)
-                        if(self._verbose):
-                            print(f'{raw_path} closed.', flush=True)
-
-                    # Start a thread running that function.
-                    thread = threading.Thread(target=cleanup)
-                    thread.start()
-
-                # Load synchronously so the data (and its actual size)
-                # is available before the first read/stat. This ensures
-                # getattr returns the real file size, not a PCM estimate.
-                load()
-            else:
-                # Another thread is already loading this track.
-                # Wait for it to finish so size is correct.
-                while(True):
-                    with(self.rwlock):
-                        if(self._open_subtracks[raw_path]['Audio'] is not None):
-                            break
-                    time.sleep(0.1)
-            # Return success.
             return 0
         else:
             # With any other file, just pass it along normally.
@@ -778,21 +849,30 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
             # For all non-FLACCue files, just access it normally.
             os.lseek(fh, offset, 0)
             return os.read(fh, size)
-        # Data is always loaded by the time read() is called (open blocks until ready).
-        with(self.rwlock):
+        # Read from cache.
+        with self.rwlock:
             self._open_subtracks[path]['Last Access'] = time.time()
-            audio = self._open_subtracks[path]['Audio']
-        if(audio is None or offset >= len(audio)):
+            cache_ref = self._open_subtracks[path]['CacheFile']
+            cached_size = self._open_subtracks[path]['Size']
+        if(cache_ref is None or offset >= cached_size):
             return b''
-        return audio[offset:offset+size].tobytes()
+        if isinstance(cache_ref, str):
+            # Disk cache — read from file.
+            with open(cache_ref, 'rb') as cf:
+                cf.seek(offset)
+                return cf.read(size)
+        else:
+            # In-memory cache (bytes).
+            return cache_ref[offset:offset+size]
 
     def readdir(self, path, fh, *args, **pargs):
         """Read the contents of the directory."""
         path = self.clean_path(path)
-        files = os.listdir(path)
+        files = [f for f in os.listdir(path) if f != '@eaDir']
         i = 0
         while(i < len(files)):
-            if(os.path.splitext(files[i])[1] == '.cue'):
+            full = os.path.join(path, files[i])
+            if(os.path.splitext(files[i])[1] == '.cue' and os.path.isfile(full)):
                 cue_file = files.pop(i)
                 try:
                     to_add, meta, to_remove = self.get_cue_files(
@@ -816,7 +896,13 @@ class FLACCue(fuse.LoggingMixIn, fuse.Operations):
             # If we're closing a FLACCue file...
             if(path in self._open_subtracks):
                 # Delete the file handle from the stored list.
-                del self._open_subtracks[path]['Positions'][fh]
+                self._open_subtracks[path]['Positions'].pop(fh, None)
+                # Keep cache alive — background thread will clean up
+                # stale entries after CACHE_IDLE_TIMEOUT_SECONDS.
+                self._open_subtracks[path]['Last Access'] = time.time()
+                if(self._verbose and
+                   len(self._open_subtracks[path]['Positions']) == 0):
+                    print(f'{path} closed (cached).', flush=True)
         # Close the OS reference to the file.
         return os.close(fh)
 
@@ -842,8 +928,18 @@ if __name__ == '__main__':
     parser.add_argument('-v', '--verbose',
                         dest='verbose', action='store_true',
                         help='Whether to print verbose messages.')
+    parser.add_argument('--cache-dir',
+                        dest='cache_dir', type=str, default=None,
+                        help='Directory for decoded track cache files on disk. '
+                             'Without this flag, decoded tracks are held in memory.')
+    parser.add_argument('--cache-ttl',
+                        dest='cache_ttl', type=int, default=None,
+                        help='Seconds to keep decoded tracks cached after last access '
+                             f'(default: {CACHE_IDLE_TIMEOUT_SECONDS}).')
     args = parser.parse_args()
 
-    fuse_obj = fuse.FUSE(FLACCue(args.root, args.mount, format=args.format, verbose=args.verbose),
+    fuse_obj = fuse.FUSE(FLACCue(args.root, args.mount, format=args.format,
+                                  cache_dir=args.cache_dir, cache_ttl=args.cache_ttl,
+                                  verbose=args.verbose),
                          args.mount, foreground=True, allow_other=True,
                          raw_fi=True)
